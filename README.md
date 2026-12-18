@@ -15,7 +15,8 @@ parkos-parking-system/
 │   ├── main.py            # FastAPI app + all routes
 │   ├── db.py               # Connection handling + schema setup
 │   ├── parking.py         # Lot logic (park, remove, status)
-│   ├── reports.py         # Daily report generator + paginated log reads
+│   ├── reports.py         # Daily/all-time reports (SQL-aggregated) + CSV export
+│   ├── timeutil.py        # IST (India Standard Time) display/day-bucketing helpers
 │   ├── requirements.txt
 │   ├── data/               # Local report .txt output (auto-created)
 │   └── tests/
@@ -43,13 +44,14 @@ to the actual deployment.
 ## Features
 
 **Backend (FastAPI)**
-- `POST /api/login` — Exchange the operator password for a session token
+- `POST /api/login` — Exchange the operator password for a session token (rate-limited per IP; optionally records an operator name, carried in the token)
 - `POST /api/park` — Park a vehicle; returns assigned slot *(requires login)*
-- `POST /api/checkout/{vehicle_number}` — Checkout, calculate fee, log session *(requires login)*
+- `POST /api/checkout/{vehicle_number}` — Checkout, calculate fee, log session, return a UPI payment link + QR code if `UPI_VPA` is set *(requires login)*
 - `GET  /api/status` — Slot occupancy stats
 - `GET  /api/vehicles` — Currently parked vehicles
 - `GET  /api/log` — Transaction history, paginated (`?limit=&offset=`)
-- `GET  /api/report` — Daily revenue report (JSON + saves `.txt`)
+- `GET  /api/log/export` — Full transaction history as a CSV download
+- `GET  /api/report` — Daily revenue report, bucketed by **IST calendar day** (`?report_date=YYYY-MM-DD`, defaults to today in IST); add `&format=csv` for a CSV download instead of JSON
 - `GET  /api/summary` — All-time totals
 
 Browsing (status, vehicle list, history, reports) doesn't require
@@ -58,13 +60,16 @@ out a vehicle - are gated behind the operator login.
 
 **Frontend (Vanilla SPA)**
 - Dashboard with live stats + quick park/checkout
-- Operator login modal (only needed for park/checkout)
-- Park Vehicle & Checkout pages
-- Active vehicle table with inline checkout
+- Operator login modal with an optional name, so parked/checked-out
+  rows and receipts show *who* handled them (only needed for park/checkout)
+- Park Vehicle & Checkout pages, with a confirmation prompt before checkout
+- Active vehicle table with inline checkout + an OVERSTAY badge past 12 hours
 - Visual slot map (free / occupied)
-- Daily revenue report with per-type breakdown
-- Paginated transaction history (newest first, "Load More")
-- Receipt modal on checkout
+- Daily revenue report with a date picker (defaults to today in IST)
+  and a per-type breakdown, plus CSV export
+- Paginated transaction history (newest first, "Load More"), plus full CSV export
+- Receipt modal on checkout, with a UPI QR code (if configured), a
+  print button, and the operator who processed it
 - Toast notifications
 
 ---
@@ -81,6 +86,19 @@ Minimum charge: 1 hour.
 
 ---
 
+## Timezone
+
+All timestamps are stored in UTC (`TIMESTAMPTZ` columns) and converted
+to IST (India Standard Time, UTC+5:30, no DST) at the point of display
+or when bucketing a transaction into a calendar day for the daily
+report - see `backend/timeutil.py`. This matters because a vehicle
+that checks out at, say, 11:30 PM IST has already crossed into the
+next UTC day; bucketing by day in UTC (or using naive server-local
+timestamps, as this app originally did) would silently attribute that
+transaction to the wrong day's report.
+
+---
+
 ## Getting Started
 
 ### 1 — Environment variables
@@ -94,6 +112,13 @@ directly in your shell). Required:
 
 `backend/main.py` and `db.py` will raise a clear error naming exactly
 which one is missing if you forget one.
+
+Optional:
+- `UPI_VPA` — your UPI ID (e.g. `yourname@okaxis`). If set, checkout
+  returns a UPI payment link + QR code for the fee. Leave unset to
+  skip payment collection entirely - checkout still works.
+- `UPI_PAYEE_NAME` — display name shown in the operator's UPI app
+  (defaults to `ParkOS`).
 
 ### 2 — Backend
 
@@ -134,10 +159,13 @@ pytest tests/ -v
 ```
 
 `test_api.py` needs `DATABASE_URL` pointed at a real (ideally scratch)
-Postgres database and truncates `active_sessions`/`parking_log`
-between tests. `test_auth.py` doesn't touch the database at all and
-runs regardless. CI (`.github/workflows/tests.yml`) runs both against
-a throwaway Postgres service container on every push/PR.
+Postgres database and truncates `active_sessions`/`parking_log`/`login_attempts`
+between tests (including coverage for IST day-boundary bucketing,
+operator tracking, and login rate limiting). `test_auth.py` doesn't
+touch the database at all and runs regardless - including through
+`/api/login`, which fails open on the rate-limit check when there's no
+DB to check against. CI (`.github/workflows/tests.yml`) runs both
+against a throwaway Postgres service container on every push/PR.
 
 ---
 
@@ -161,15 +189,42 @@ doesn't need this changed since the frontend and API share an origin.
 - Parking and checkout require an operator login (`POST /api/login`
   with `OPERATOR_PASSWORD`, returns a signed bearer token valid for 12
   hours). Read-only endpoints are intentionally left open.
+- Login is rate-limited per IP (5 failed attempts / 15 minutes,
+  tracked in the `login_attempts` table) to slow down brute-forcing
+  the single shared password. If the attempt log can't be reached,
+  the check fails open rather than locking every operator out.
 - `vehicle_number` is restricted server-side to letters, numbers,
-  hyphens, and spaces (max 20 characters) and the frontend HTML-escapes
-  everything it renders, closing the stored-XSS gap that used to exist
-  here.
+  hyphens, and spaces (max 20 characters) on **both** `/api/park` and
+  `/api/checkout/{vehicle_number}`, and the frontend HTML-escapes
+  everything it renders (including toast notifications), closing the
+  stored-XSS gaps that used to exist here.
 - This is deliberately a single shared operator credential, not
   per-user accounts with roles - right-sized for one login gating two
-  write endpoints. If you need per-operator accounts or an
-  admin/attendant role split later, replace `auth.py` rather than
-  extending it in place.
+  write endpoints. An operator can optionally give their name at
+  login; it's embedded in their session token and recorded on the
+  park/checkout rows they create, for lightweight accountability
+  (e.g. "who checked this vehicle out") without a real user table. If
+  you need per-operator accounts, roles, or a separate park-by/
+  checkout-by pair later, replace `auth.py` rather than extending it
+  in place.
+- The UPI link/QR code at checkout is a convenience for the operator
+  to show the driver - it is **not** a payment gateway integration.
+  Nothing here confirms a payment actually happened; the operator
+  still has to see the money (cash, or a confirmation in their own
+  UPI app) before releasing the vehicle.
+
+---
+
+## Not implemented
+
+A few things flagged as possible next steps were deliberately left out
+of this round of changes, since they're bigger architectural additions
+rather than fixes to the existing code:
+- **Hardware/IoT integration** - automatic gate barriers, entry/exit
+  sensors (e.g. ESP32-based), or camera-based plate recognition. Every
+  entry/exit here is still operator-triggered.
+- **Slot zoning/typing** - slots aren't reserved by vehicle type or
+  physical zone; `ParkingLot` just assigns the first free slot.
 
 ---
 

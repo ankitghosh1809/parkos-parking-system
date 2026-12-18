@@ -1,16 +1,19 @@
 import os
 import sys
+from datetime import date
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
+import auth
 import db
 from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError
 from reports import (
     count_log_entries,
     generate_daily_report,
     get_all_time_summary,
+    get_daily_report,
     read_log,
 )
 
@@ -25,7 +28,7 @@ def clean_tables():
     conn = db.get_connection()
     db.ensure_schema(conn)
     with conn.cursor() as cur:
-        cur.execute("TRUNCATE active_sessions, parking_log RESTART IDENTITY")
+        cur.execute("TRUNCATE active_sessions, parking_log, login_attempts RESTART IDENTITY")
     conn.commit()
     conn.close()
     yield
@@ -120,3 +123,73 @@ class TestPagination:
     def test_no_limit_returns_everything(self):
         self._log_n_sessions(5)
         assert len(read_log()) == 5
+
+
+class TestOperatorTracking:
+    def test_operator_recorded_on_park_and_checkout(self):
+        lot = ParkingLot(5)
+        lot.park_vehicle("WB-01-AB-1234", "car", operator="Asha")
+        assert lot.get_parked_vehicles()[0]["operator"] == "Asha"
+
+        lot.remove_vehicle("WB-01-AB-1234", operator="Rahim")
+        assert read_log()[0]["operator"] == "Rahim"
+
+    def test_operator_optional(self):
+        """Direct/internal callers that don't pass operator= still work."""
+        lot = ParkingLot(5)
+        lot.park_vehicle("WB-01-AB-9999", "car")
+        lot.remove_vehicle("WB-01-AB-9999")
+        assert read_log()[0]["operator"] is None
+
+
+class TestIstDayBoundary:
+    def test_near_midnight_ist_buckets_to_correct_day(self):
+        """19:00 UTC on day N is 00:30 IST on day N+1 - the report for
+        day N+1 (IST) must include it, and the report for day N (IST)
+        must not. This is the exact bug the TIMESTAMPTZ + AT TIME ZONE
+        'Asia/Kolkata' rewrite fixes: naive server-local timestamps
+        used to misattribute transactions like this to the wrong day.
+        """
+        conn = db.get_connection()
+        db.ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO parking_log
+                    (vehicle_number, vehicle_type, slot, entry_time,
+                     exit_time, duration_hours, fee, operator)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    "WB-01-AB-1234", "car", 1,
+                    "2026-12-16 18:00:00+00", "2026-12-16 19:00:00+00",
+                    1.0, 20.0, "Asha",
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        assert get_daily_report(date(2026, 12, 17))["total_vehicles"] == 1
+        assert get_daily_report(date(2026, 12, 16))["total_vehicles"] == 0
+
+
+class TestLoginRateLimiting:
+    def test_not_limited_before_threshold(self):
+        for _ in range(auth.MAX_FAILED_LOGIN_ATTEMPTS - 1):
+            auth.record_login_attempt("1.2.3.4", success=False)
+        assert auth.is_login_rate_limited("1.2.3.4") is False
+
+    def test_limited_after_threshold(self):
+        for _ in range(auth.MAX_FAILED_LOGIN_ATTEMPTS):
+            auth.record_login_attempt("1.2.3.4", success=False)
+        assert auth.is_login_rate_limited("1.2.3.4") is True
+
+    def test_successful_attempts_dont_count_against_limit(self):
+        for _ in range(auth.MAX_FAILED_LOGIN_ATTEMPTS):
+            auth.record_login_attempt("1.2.3.4", success=True)
+        assert auth.is_login_rate_limited("1.2.3.4") is False
+
+    def test_limit_is_per_ip(self):
+        for _ in range(auth.MAX_FAILED_LOGIN_ATTEMPTS):
+            auth.record_login_attempt("1.2.3.4", success=False)
+        assert auth.is_login_rate_limited("5.6.7.8") is False

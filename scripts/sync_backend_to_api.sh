@@ -21,7 +21,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for f in auth.py db.py main.py parking.py; do
+for f in auth.py db.py main.py parking.py timeutil.py; do
   cp "backend/$f" "api/$f"
   echo "synced api/$f"
 done

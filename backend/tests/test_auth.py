@@ -15,6 +15,14 @@ import time
 os.environ.setdefault("SECRET_KEY", "pytest-only-secret-do-not-use-in-prod")
 os.environ.setdefault("OPERATOR_PASSWORD", "pytest-only-password")
 
+# Read back whatever actually ended up in the environment rather than
+# hardcoding the setdefault fallback below: CI sets its own
+# OPERATOR_PASSWORD, which wins over the setdefault above, so a test
+# that hardcoded "pytest-only-password" would silently fail against a
+# real CI-provided value instead of testing against whatever password
+# is actually in force for this run.
+TEST_PASSWORD = os.environ["OPERATOR_PASSWORD"]
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import auth
@@ -56,7 +64,7 @@ class TestTokens:
 
 class TestPassword:
     def test_correct_password_accepted(self):
-        assert auth.check_password("pytest-only-password") is True
+        assert auth.check_password(TEST_PASSWORD) is True
 
     def test_wrong_password_rejected(self):
         assert auth.check_password("definitely-wrong") is False
@@ -92,7 +100,7 @@ class TestProtectedRoutes:
         assert res.status_code == 401
 
     def test_login_correct_password_returns_token(self):
-        res = self.client.post("/api/login", json={"password": "pytest-only-password"})
+        res = self.client.post("/api/login", json={"password": TEST_PASSWORD})
         assert res.status_code == 200
         assert "token" in res.json()
 
@@ -100,7 +108,7 @@ class TestProtectedRoutes:
         # Regression test for the stored-XSS fix: this must never reach
         # the database - it should fail Pydantic validation (422).
         token = self.client.post(
-            "/api/login", json={"password": "pytest-only-password"}
+            "/api/login", json={"password": TEST_PASSWORD}
         ).json()["token"]
         res = self.client.post(
             "/api/park",
@@ -111,7 +119,7 @@ class TestProtectedRoutes:
 
     def test_park_rejects_bad_vehicle_type(self):
         token = self.client.post(
-            "/api/login", json={"password": "pytest-only-password"}
+            "/api/login", json={"password": TEST_PASSWORD}
         ).json()["token"]
         res = self.client.post(
             "/api/park",

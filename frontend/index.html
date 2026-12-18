@@ -615,6 +615,17 @@
     .refresh-btn:hover { color: var(--accent); }
     .spin { animation: spin 1s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ── PRINT (receipt only) ────────────────────────── */
+    @media print {
+      body * { visibility: hidden; }
+      #receipt-print-area, #receipt-print-area * { visibility: visible; }
+      #receipt-print-area {
+        position: absolute; top: 0; left: 0; width: 100%;
+        border: none; box-shadow: none;
+      }
+      .no-print { display: none !important; }
+    }
   </style>
 </head>
 <body>
@@ -768,8 +779,8 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Slot</th><th>Vehicle No.</th><th>Type</th><th>Entry Time</th><th>Action</th></tr></thead>
-              <tbody id="dash-table"><tr><td colspan="5" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
+              <thead><tr><th>Slot</th><th>Vehicle No.</th><th>Type</th><th>Entry Time</th><th>Operator</th><th>Action</th></tr></thead>
+              <tbody id="dash-table"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -850,8 +861,8 @@
       <div class="panel">
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Slot</th><th>Vehicle No.</th><th>Type</th><th>Entry Time</th><th>Action</th></tr></thead>
-            <tbody id="vehicles-table"><tr><td colspan="5" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
+            <thead><tr><th>Slot</th><th>Vehicle No.</th><th>Type</th><th>Entry Time</th><th>Operator</th><th>Action</th></tr></thead>
+            <tbody id="vehicles-table"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -886,7 +897,11 @@
           <div class="page-title">REVENUE <span>REPORT</span></div>
           <div class="page-subtitle">Daily financial summary</div>
         </div>
-        <button class="btn btn-primary btn-sm" onclick="loadReport()">GENERATE</button>
+        <div style="display:flex;gap:10px;align-items:center">
+          <input type="date" id="r-date" style="width:auto" />
+          <button class="btn btn-primary btn-sm" onclick="loadReport()">GENERATE</button>
+          <button class="btn btn-ghost btn-sm" onclick="exportReportCsv()">EXPORT CSV</button>
+        </div>
       </div>
 
       <div style="max-width:700px">
@@ -925,8 +940,8 @@
           <div class="panel-header"><span class="panel-title">Today's Transactions</span></div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>#</th><th>Vehicle No.</th><th>Type</th><th>Slot</th><th>Duration</th><th>Entry</th><th>Exit</th><th>Fee</th></tr></thead>
-              <tbody id="report-table"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:32px">Click GENERATE to load today's report</td></tr></tbody>
+              <thead><tr><th>#</th><th>Vehicle No.</th><th>Type</th><th>Slot</th><th>Duration</th><th>Entry</th><th>Exit</th><th>Operator</th><th>Fee</th></tr></thead>
+              <tbody id="report-table"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:32px">Click GENERATE to load today's report</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -940,13 +955,16 @@
           <div class="page-title">TRANSACTION <span>HISTORY</span></div>
           <div class="page-subtitle">All completed parking sessions</div>
         </div>
-        <button class="btn btn-ghost btn-sm" onclick="loadHistory()">REFRESH</button>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-ghost btn-sm" onclick="exportLogCsv()">EXPORT CSV</button>
+          <button class="btn btn-ghost btn-sm" onclick="loadHistory()">REFRESH</button>
+        </div>
       </div>
       <div class="panel">
         <div class="table-wrap">
           <table>
-            <thead><tr><th>#</th><th>Vehicle No.</th><th>Type</th><th>Slot</th><th>Duration</th><th>Entry</th><th>Exit</th><th>Fee</th></tr></thead>
-            <tbody id="history-table"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
+            <thead><tr><th>#</th><th>Vehicle No.</th><th>Type</th><th>Slot</th><th>Duration</th><th>Entry</th><th>Exit</th><th>Operator</th><th>Fee</th></tr></thead>
+            <tbody id="history-table"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:32px">Loading…</td></tr></tbody>
           </table>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-top:1px solid var(--border)">
@@ -965,6 +983,10 @@
     <div class="modal-title">OPERATOR LOGIN</div>
     <div class="modal-sub">Required to park or check out vehicles</div>
     <div class="form-row" style="margin-top:16px">
+      <label>Operator Name (optional)</label>
+      <input type="text" id="login-operator" placeholder="Your name" maxlength="50" autocomplete="name">
+    </div>
+    <div class="form-row">
       <label>Password</label>
       <input type="password" id="login-password" placeholder="Operator password" onkeydown="loginOnEnter(event)" autocomplete="current-password">
     </div>
@@ -979,12 +1001,16 @@
 
 <!-- CHECKOUT RECEIPT MODAL -->
 <div class="modal-backdrop" id="receipt-modal">
-  <div class="modal">
+  <div class="modal" id="receipt-print-area">
     <div class="modal-title">PARKING RECEIPT</div>
     <div class="modal-sub" id="receipt-vehicle"></div>
     <div id="receipt-rows"></div>
+    <div id="receipt-pay" style="display:none;text-align:center;margin-top:16px"></div>
     <hr class="divider"/>
-    <button class="btn btn-primary" onclick="closeModal()" style="width:100%;margin-top:12px">DONE</button>
+    <div class="no-print" style="display:flex;gap:10px;margin-top:12px">
+      <button class="btn btn-ghost" onclick="window.print()" style="flex:1">PRINT</button>
+      <button class="btn btn-primary" onclick="closeModal()" style="flex:2">DONE</button>
+    </div>
   </div>
 </div>
 
@@ -995,6 +1021,7 @@
   // ── CONFIG ────────────────────────────────────────────────
   const API = "";
   const TOKEN_KEY = 'parkos_token';
+  const OPERATOR_KEY = 'parkos_operator';
 
   // ── SECURITY: escape any user-supplied value before it goes into
   // innerHTML, whether as text content or inside an attribute. Every
@@ -1012,13 +1039,23 @@
   // ── AUTH ──────────────────────────────────────────────────
   function getToken() { return localStorage.getItem(TOKEN_KEY); }
   function setToken(t) { localStorage.setItem(TOKEN_KEY, t); updateAuthBadge(); }
-  function clearToken() { localStorage.removeItem(TOKEN_KEY); updateAuthBadge(); }
+  function getOperatorName() { return localStorage.getItem(OPERATOR_KEY) || ''; }
+  function setOperatorName(name) {
+    if (name) localStorage.setItem(OPERATOR_KEY, name);
+    else localStorage.removeItem(OPERATOR_KEY);
+  }
+  function clearToken() {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(OPERATOR_KEY);
+    updateAuthBadge();
+  }
 
   function updateAuthBadge() {
     const badge = document.getElementById('auth-badge');
     if (!badge) return;
     if (getToken()) {
-      badge.innerHTML = `<span style="color:var(--green)">OPERATOR LOGGED IN</span> · <a href="#" onclick="logout();return false;" style="color:var(--muted)">Logout</a>`;
+      const who = getOperatorName() ? escapeHtml(getOperatorName()) : 'OPERATOR';
+      badge.innerHTML = `<span style="color:var(--green)">${who} LOGGED IN</span> · <a href="#" onclick="logout();return false;" style="color:var(--muted)">Logout</a>`;
     } else {
       badge.innerHTML = `<a href="#" onclick="openLogin();return false;" style="color:var(--accent)">OPERATOR LOGIN</a>`;
     }
@@ -1027,6 +1064,7 @@
   function openLogin(message) {
     document.getElementById('login-error').textContent = message || '';
     document.getElementById('login-password').value = '';
+    document.getElementById('login-operator').value = getOperatorName();
     document.getElementById('login-modal').classList.add('open');
     setTimeout(() => document.getElementById('login-password').focus(), 50);
   }
@@ -1036,6 +1074,7 @@
 
   async function submitLogin() {
     const pw = document.getElementById('login-password').value;
+    const operator = document.getElementById('login-operator').value.trim();
     if (!pw) { document.getElementById('login-error').textContent = 'Password required'; return; }
     const btn = document.getElementById('login-btn');
     btn.disabled = true;
@@ -1043,10 +1082,11 @@
       const res = await fetch(API + '/api/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pw }),
+        body: JSON.stringify({ password: pw, operator: operator || null }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Login failed');
+      setOperatorName(operator);
       setToken(data.token);
       closeLogin();
       toast('success', 'LOGGED IN', 'You can now park and check out vehicles.');
@@ -1105,7 +1145,7 @@
   function toast(type, title, msg) {
     const el = document.createElement('div');
     el.className = `toast ${type}`;
-    el.innerHTML = `<div class="toast-title">${title}</div><div>${msg}</div>`;
+    el.innerHTML = `<div class="toast-title">${escapeHtml(title)}</div><div>${escapeHtml(msg)}</div>`;
     document.getElementById('toast-container').appendChild(el);
     setTimeout(() => el.remove(), 4000);
   }
@@ -1160,10 +1200,29 @@
     refreshSidebar();
   }
 
+  // Vehicles still parked past this many hours get an OVERSTAY badge.
+  const OVERSTAY_HOURS = 12;
+
+  function parseIstString(s) {
+    // entry_time from the API is already an IST wall-clock string
+    // ("YYYY-MM-DD HH:MM:SS" - see timeutil.to_ist_str on the
+    // backend). Appending the IST offset makes Date parse it as the
+    // correct absolute instant, instead of (wrongly) treating it as
+    // local time in whatever timezone the browser happens to be in.
+    return new Date(s.replace(' ', 'T') + '+05:30');
+  }
+
+  function overstayBadge(entryTimeStr) {
+    const hours = (Date.now() - parseIstString(entryTimeStr)) / 3600000;
+    return hours > OVERSTAY_HOURS
+      ? ` <span class="badge" style="background:rgba(239,68,68,0.15);color:var(--red)">OVERSTAY</span>`
+      : '';
+  }
+
   function renderVehicleTable(tbodyId, vehicles, withAction = false) {
     const tbody = document.getElementById(tbodyId);
     if (!vehicles.length) {
-      tbody.innerHTML = `<tr><td colspan="5"><div class="empty-state"><div class="empty-state-icon">🅿</div><p>No vehicles currently parked</p></div></td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state"><div class="empty-state-icon">🅿</div><p>No vehicles currently parked</p></div></td></tr>`;
       return;
     }
     tbody.innerHTML = vehicles.map(v => `
@@ -1171,7 +1230,8 @@
         <td><strong>${escapeHtml(v.slot)}</strong></td>
         <td><span style="font-family:var(--mono);font-size:13px;font-weight:700">${escapeHtml(v.vehicle_number)}</span></td>
         <td>${typeBadge(v.vehicle_type)}</td>
-        <td style="color:var(--muted)">${escapeHtml(v.entry_time)}</td>
+        <td style="color:var(--muted)">${escapeHtml(v.entry_time)}${overstayBadge(v.entry_time)}</td>
+        <td style="color:var(--muted)">${escapeHtml(v.operator || '—')}</td>
         <td>${withAction ? `<button class="btn btn-danger btn-sm" data-vehicle="${escapeHtml(v.vehicle_number)}" onclick="quickCheckoutFromTable(this.dataset.vehicle)">CHECKOUT</button>` : ''}</td>
       </tr>
     `).join('');
@@ -1246,6 +1306,7 @@
   }
 
   async function doCheckout(num) {
+    if (!confirm(`Check out ${num}? This can't be undone.`)) return;
     try {
       const r = await api(`/api/checkout/${encodeURIComponent(num)}`, { method: 'POST' });
       showReceipt(r);
@@ -1264,8 +1325,23 @@
     document.getElementById('receipt-rows').innerHTML = `
       <div class="receipt-row"><span class="key">Slot</span><span class="val">${r.slot}</span></div>
       <div class="receipt-row"><span class="key">Duration</span><span class="val">${r.duration_hours} hour(s)</span></div>
+      ${r.operator ? `<div class="receipt-row"><span class="key">Operator</span><span class="val">${escapeHtml(r.operator)}</span></div>` : ''}
       <div class="receipt-row"><span class="key">Total Fee</span><span class="val receipt-total">₹ ${r.fee.toFixed(2)}</span></div>
     `;
+    const pay = document.getElementById('receipt-pay');
+    if (r.qr_svg) {
+      // qr_svg is generated server-side from a fee amount and VPA we
+      // control (see main.py: _upi_payment), never from user input -
+      // safe to inject directly, same trust level as the rest of r.
+      pay.innerHTML = `
+        <div style="font-family:var(--mono);font-size:10px;color:var(--muted);letter-spacing:1px;text-transform:uppercase;margin-bottom:8px">Scan to pay via UPI</div>
+        <div style="background:#fff;display:inline-block;padding:10px">${r.qr_svg}</div>
+      `;
+      pay.style.display = 'block';
+    } else {
+      pay.innerHTML = '';
+      pay.style.display = 'none';
+    }
     document.getElementById('receipt-modal').classList.add('open');
   }
 
@@ -1311,7 +1387,8 @@
   // ── REPORT ────────────────────────────────────────────────
   async function loadReport() {
     try {
-      const r = await api('/api/report');
+      const d = document.getElementById('r-date').value;
+      const r = await api('/api/report' + (d ? `?report_date=${d}` : ''));
       document.getElementById('r-total').textContent    = r.total_vehicles;
       document.getElementById('r-rev').textContent      = '₹' + r.total_revenue.toLocaleString();
       document.getElementById('r-cars').textContent     = r.breakdown.car?.count    ?? 0;
@@ -1323,7 +1400,7 @@
 
       const tbody = document.getElementById('report-table');
       if (!r.transactions.length) {
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:32px">No transactions today</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:32px">No transactions today</td></tr>`;
         return;
       }
       tbody.innerHTML = r.transactions.map((t, i) => `
@@ -1335,12 +1412,18 @@
           <td>${escapeHtml(t.duration_hours)}h</td>
           <td style="color:var(--muted)">${escapeHtml(t.entry_time)}</td>
           <td style="color:var(--muted)">${escapeHtml(t.exit_time)}</td>
+          <td style="color:var(--muted)">${escapeHtml(t.operator || '—')}</td>
           <td style="color:var(--accent);font-weight:700">₹${parseFloat(t.fee).toFixed(2)}</td>
         </tr>
       `).join('');
     } catch (e) {
       toast('error', 'ERROR', e.message);
     }
+  }
+
+  function exportReportCsv() {
+    const d = document.getElementById('r-date').value;
+    window.open(API + '/api/report?format=csv' + (d ? `&report_date=${d}` : ''), '_blank');
   }
 
   // ── HISTORY (paginated - the log grows without bound, so we only
@@ -1373,7 +1456,7 @@
   function renderHistoryTable(total) {
     const tbody = document.getElementById('history-table');
     if (!historyRows.length) {
-      tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state"><div class="empty-state-icon">📋</div><p>No transactions yet</p></div></td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><div class="empty-state-icon">📋</div><p>No transactions yet</p></div></td></tr>`;
     } else {
       tbody.innerHTML = historyRows.map((r, i) => `
         <tr>
@@ -1384,6 +1467,7 @@
           <td>${escapeHtml(r.duration_hours)}h</td>
           <td style="color:var(--muted)">${escapeHtml(r.entry_time)}</td>
           <td style="color:var(--muted)">${escapeHtml(r.exit_time)}</td>
+          <td style="color:var(--muted)">${escapeHtml(r.operator || '—')}</td>
           <td style="color:var(--accent);font-weight:700">₹${parseFloat(r.fee).toFixed(2)}</td>
         </tr>
       `).join('');
@@ -1395,7 +1479,12 @@
     if (moreBtn) moreBtn.style.display = historyRows.length < total ? 'inline-flex' : 'none';
   }
 
+  function exportLogCsv() {
+    window.open(API + '/api/log/export', '_blank');
+  }
+
   // ── INIT ──────────────────────────────────────────────────
+  document.getElementById('r-date').value = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   updateAuthBadge();
   loadDashboard();
   setInterval(refreshHeader, 30000);

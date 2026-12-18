@@ -6,6 +6,13 @@ password hashing library, because there's exactly one credential to
 check and nothing is stored at rest. If this ever needs per-user
 accounts or roles, replace this module rather than growing it.
 
+The token can optionally carry an operator's self-reported name (the
+"op" claim) so routes can attribute actions without real per-user
+accounts - see create_token/require_auth. Login attempts are also
+rate-limited per IP, which needs the login_attempts table in db.py,
+so this module now depends on db.get_connection (it used to be
+DB-free/stateless).
+
 Required env vars:
   OPERATOR_PASSWORD  - the shared password operators log in with
   SECRET_KEY         - random string used to sign tokens (NOT the password)
@@ -20,7 +27,12 @@ import time
 
 from fastapi import Header, HTTPException
 
+from db import get_connection, ensure_schema
+
 TOKEN_TTL_SECONDS = 12 * 60 * 60  # 12 hours
+
+MAX_FAILED_LOGIN_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 15 * 60  # window the failed attempts are counted over
 
 
 def _secret() -> bytes:
@@ -48,25 +60,40 @@ def _sign(payload_b64: str) -> str:
     return _b64encode(sig)
 
 
-def create_token() -> str:
-    """Issue a signed token that's valid for TOKEN_TTL_SECONDS."""
+def create_token(operator: str = None) -> str:
+    """Issue a signed token that's valid for TOKEN_TTL_SECONDS.
+
+    operator, if given, is the operator's self-reported name, carried
+    in the token so later requests can attribute an action to them
+    (see require_auth) without a real per-user login system.
+    """
     payload = {"exp": int(time.time()) + TOKEN_TTL_SECONDS}
+    if operator:
+        payload["op"] = operator.strip()[:50]
     payload_b64 = _b64encode(json.dumps(payload).encode())
     return f"{payload_b64}.{_sign(payload_b64)}"
 
 
-def verify_token(token: str) -> bool:
-    """Check a token's signature and expiry. Never raises on bad input."""
+def _decode_token(token: str):
+    """Check a token's signature and expiry. Returns the payload dict
+    on success, None on any failure. Never raises on bad input."""
     if not token or "." not in token:
-        return False
+        return None
     payload_b64, _, sig = token.partition(".")
     if not hmac.compare_digest(_sign(payload_b64), sig):
-        return False
+        return None
     try:
         payload = json.loads(_b64decode(payload_b64))
     except Exception:
-        return False
-    return isinstance(payload, dict) and payload.get("exp", 0) > time.time()
+        return None
+    if not isinstance(payload, dict) or payload.get("exp", 0) <= time.time():
+        return None
+    return payload
+
+
+def verify_token(token: str) -> bool:
+    """Check a token's signature and expiry. Never raises on bad input."""
+    return _decode_token(token) is not None
 
 
 def check_password(password: str) -> bool:
@@ -77,10 +104,16 @@ def check_password(password: str) -> bool:
     return hmac.compare_digest(password or "", expected)
 
 
-def require_auth(authorization: str = Header(default=None)) -> None:
+def require_auth(authorization: str = Header(default=None)) -> str:
     """FastAPI dependency: raises 401 unless a valid bearer token is present.
 
-    Usage: @app.post("/api/park", dependencies=[Depends(require_auth)])
+    Returns the operator name embedded in the token (or "" if the
+    operator didn't give one at login), so a route can capture who
+    performed the action:
+
+        @app.post("/api/park", ...)
+        def park_vehicle(body: ParkRequest, operator: str = Depends(require_auth)):
+            ...
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
@@ -88,8 +121,53 @@ def require_auth(authorization: str = Header(default=None)) -> None:
             detail="Login required. Include 'Authorization: Bearer <token>'.",
         )
     token = authorization[len("Bearer "):]
-    if not verify_token(token):
+    payload = _decode_token(token)
+    if payload is None:
         raise HTTPException(
             status_code=401,
             detail="Session expired or invalid. Please log in again.",
         )
+    return payload.get("op") or ""
+
+
+def record_login_attempt(ip: str, success: bool) -> None:
+    """Log one login attempt for rate limiting.
+
+    Stored in the DB rather than in-memory because Vercel serverless
+    invocations don't share memory with each other. Opportunistically
+    clears attempts older than a day first, so this table doesn't
+    grow forever without needing a separate cleanup job.
+    """
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM login_attempts WHERE attempted_at < now() - interval '1 day'"
+            )
+            cur.execute(
+                "INSERT INTO login_attempts (ip, success) VALUES (%s, %s)",
+                (ip or "unknown", success),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def is_login_rate_limited(ip: str) -> bool:
+    """True if this IP has had too many failed logins in the lockout window."""
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS n FROM login_attempts
+                WHERE ip = %s AND success = false
+                  AND attempted_at > now() - (%s * interval '1 second')
+                """,
+                (ip or "unknown", LOGIN_LOCKOUT_SECONDS),
+            )
+            return cur.fetchone()["n"] >= MAX_FAILED_LOGIN_ATTEMPTS
+    finally:
+        conn.close()

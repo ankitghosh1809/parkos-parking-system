@@ -1,21 +1,33 @@
+import io
 import os
 import re
 import sys
+from typing import Optional
+from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fastapi import Depends, FastAPI, HTTPException
+import qrcode
+import qrcode.image.svg
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 from datetime import date
 
-from auth import check_password, create_token, require_auth
+from auth import (
+    check_password,
+    create_token,
+    is_login_rate_limited,
+    record_login_attempt,
+    require_auth,
+)
 from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError
 from reports import (
     count_log_entries,
-    generate_daily_report,
     get_all_time_summary,
+    get_daily_report,
     read_log,
+    rows_to_csv,
 )
 
 app = FastAPI(
@@ -43,6 +55,41 @@ app.add_middleware(
 lot = ParkingLot(total_slots=50)
 
 VEHICLE_NUMBER_PATTERN = re.compile(r"^[A-Z0-9\- ]{1,20}$")
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort caller IP for login rate limiting. Vercel (and most
+    proxies/CDNs) put the real client IP first in X-Forwarded-For;
+    request.client.host is the fallback for local/direct runs."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _upi_payment(amount: float, vehicle_number: str):
+    """UPI deep link + QR code (as inline SVG) for collecting the fee,
+    or (None, None) if no UPI_VPA is configured. Not a real payment
+    gateway integration - just the same link/QR a shop would hand you,
+    generated server-side so the frontend stays dumb. SVG (not the
+    default PNG factory) so no Pillow dependency is needed and the
+    markup can be inlined straight into the page.
+    """
+    vpa = os.environ.get("UPI_VPA")
+    if not vpa:
+        return None, None
+    params = {
+        "pa": vpa,
+        "pn": os.environ.get("UPI_PAYEE_NAME", "ParkOS"),
+        "am": f"{amount:.2f}",
+        "cu": "INR",
+        "tn": f"Parking fee {vehicle_number}",
+    }
+    upi_link = "upi://pay?" + urlencode(params)
+    img = qrcode.make(upi_link, image_factory=qrcode.image.svg.SvgPathImage)
+    buf = io.BytesIO()
+    img.save(buf)
+    return upi_link, buf.getvalue().decode()
 
 
 # ── request/response models ────────────────────────────────
@@ -75,16 +122,40 @@ class ParkRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     password: str
+    operator: Optional[str] = None
 
 
 # ── auth ───────────────────────────────────────────────────
 
 @app.post("/api/login", summary="Operator login")
-def login(body: LoginRequest):
-    """Exchanges the shared operator password for a bearer token."""
-    if not check_password(body.password):
+def login(body: LoginRequest, request: Request):
+    """Exchanges the shared operator password for a bearer token.
+
+    Rate-limited per IP to slow down brute-forcing the single shared
+    password: too many recent failures from the same IP get a 429
+    instead of a password check. Fails open (skips the rate-limit
+    check/log instead of erroring) if the attempt log can't be
+    reached - a DB hiccup shouldn't be able to lock every operator
+    out of logging in.
+    """
+    ip = _client_ip(request)
+    try:
+        limited = is_login_rate_limited(ip)
+    except Exception:
+        limited = False
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Please wait and try again.",
+        )
+    ok = check_password(body.password)
+    try:
+        record_login_attempt(ip, success=ok)
+    except Exception:
+        pass
+    if not ok:
         raise HTTPException(status_code=401, detail="Incorrect password.")
-    return {"token": create_token()}
+    return {"token": create_token(body.operator)}
 
 
 # ── routes ─────────────────────────────────────────────────
@@ -101,11 +172,11 @@ def list_vehicles():
     return {"vehicles": lot.get_parked_vehicles()}
 
 
-@app.post("/api/park", summary="Park a vehicle", dependencies=[Depends(require_auth)])
-def park_vehicle(body: ParkRequest):
+@app.post("/api/park", summary="Park a vehicle")
+def park_vehicle(body: ParkRequest, operator: str = Depends(require_auth)):
     """Parks a vehicle and returns the assigned slot. Requires operator login."""
     try:
-        slot = lot.park_vehicle(body.vehicle_number, body.vehicle_type)
+        slot = lot.park_vehicle(body.vehicle_number, body.vehicle_type, operator=operator)
     except VehicleAlreadyParkedError:
         raise HTTPException(
             status_code=409,
@@ -121,29 +192,37 @@ def park_vehicle(body: ParkRequest):
         "vehicle_number": body.vehicle_number,
         "vehicle_type": body.vehicle_type,
         "slot": slot,
+        "operator": operator,
     }
 
 
-@app.post(
-    "/api/checkout/{vehicle_number}",
-    summary="Checkout a vehicle",
-    dependencies=[Depends(require_auth)],
-)
-def checkout_vehicle(vehicle_number: str):
+@app.post("/api/checkout/{vehicle_number}", summary="Checkout a vehicle")
+def checkout_vehicle(vehicle_number: str, operator: str = Depends(require_auth)):
     """Removes a vehicle, logs the session, and returns the fee. Requires operator login."""
-    result = lot.remove_vehicle(vehicle_number.strip().upper())
+    vehicle_number = vehicle_number.strip().upper()
+    if not VEHICLE_NUMBER_PATTERN.match(vehicle_number):
+        raise HTTPException(
+            status_code=400,
+            detail="vehicle_number may only contain letters, numbers, "
+                   "hyphens, and spaces (max 20 characters)",
+        )
+    result = lot.remove_vehicle(vehicle_number, operator=operator)
     if result is None:
         raise HTTPException(
             status_code=404,
             detail=f"Vehicle '{vehicle_number}' not found in the parking lot.",
         )
     slot, duration, fee = result
+    upi_link, qr_svg = _upi_payment(fee, vehicle_number)
     return {
         "message": "Vehicle checked out successfully",
-        "vehicle_number": vehicle_number.upper(),
+        "vehicle_number": vehicle_number,
         "slot": slot,
         "duration_hours": duration,
         "fee": fee,
+        "operator": operator,
+        "upi_link": upi_link,
+        "qr_svg": qr_svg,
     }
 
 
@@ -160,9 +239,26 @@ def transaction_log(limit: int = 50, offset: int = 0):
     }
 
 
+@app.get("/api/log/export", summary="Export full transaction history as CSV")
+def export_log():
+    """Full CSV dump of the parking log. Unlike /api/log (paginated,
+    for the UI table) this reads every row - acceptable here since an
+    export is a deliberate one-off action, not a routine hot path."""
+    csv_text = rows_to_csv(read_log())
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="parking_log.csv"'},
+    )
+
+
 @app.get("/api/report", summary="Generate daily report")
-def daily_report(report_date: str = None):
-    """Generates a daily revenue report. Defaults to today."""
+def daily_report(report_date: str = None, format: str = "json"):
+    """Daily revenue report, aggregated in SQL and bucketed by IST
+    calendar day (see reports.get_daily_report). Defaults to today in
+    IST. Pass format=csv to download the day's transactions as CSV
+    instead of JSON.
+    """
     target = None
     if report_date:
         try:
@@ -170,37 +266,18 @@ def daily_report(report_date: str = None):
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
 
-    records = read_log()
-    from datetime import datetime
-    today = target or date.today()
+    report = get_daily_report(target)
 
-    day_records = []
-    for r in records:
-        try:
-            exit_dt = datetime.strptime(r["exit_time"], "%Y-%m-%d %H:%M:%S")
-            if exit_dt.date() == today:
-                day_records.append(r)
-        except (ValueError, KeyError):
-            continue
-
-    total_revenue = sum(float(r.get("fee", 0)) for r in day_records)
-    from collections import defaultdict
-    by_type = defaultdict(lambda: {"count": 0, "revenue": 0.0})
-    for r in day_records:
-        vt = r.get("vehicle_type", "unknown")
-        by_type[vt]["count"] += 1
-        by_type[vt]["revenue"] += float(r.get("fee", 0))
-
-    # also save the txt file
-    generate_daily_report(target)
-
-    return {
-        "date": str(today),
-        "total_vehicles": len(day_records),
-        "total_revenue": round(total_revenue, 2),
-        "breakdown": dict(by_type),
-        "transactions": day_records,
-    }
+    if format == "csv":
+        csv_text = rows_to_csv(report["transactions"])
+        return Response(
+            content=csv_text,
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="report_{report["date"]}.csv"'
+            },
+        )
+    return report
 
 
 @app.get("/api/summary", summary="All-time stats")

@@ -1,11 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 import psycopg2
 
 from db import get_connection, ensure_schema
+from timeutil import to_ist_str
 
 PARKING_RATES = {"car": 30, "bike": 10, "truck": 60}
-DATE_FMT = "%Y-%m-%d %H:%M:%S"
 
 MAX_SLOT_RACE_RETRIES = 3
 
@@ -42,7 +42,7 @@ class ParkingLot:
                 return slot
         return None
 
-    def park_vehicle(self, vehicle_number, vehicle_type):
+    def park_vehicle(self, vehicle_number, vehicle_type, operator=None):
         """Park a vehicle and return its assigned slot.
 
         Raises VehicleAlreadyParkedError or LotFullError instead of
@@ -51,6 +51,11 @@ class ParkingLot:
         the same "free" slot before either commits) is retried with a
         fresh free-slot scan rather than immediately failing - that
         collision doesn't mean the lot is actually full.
+
+        operator is the name of the logged-in operator who performed
+        this action (from the signed token - see auth.py), recorded
+        for accountability. Optional so direct/internal callers (and
+        existing tests) still work without it.
         """
         conn = get_connection()
         try:
@@ -69,15 +74,15 @@ class ParkingLot:
                     if slot is None:
                         raise LotFullError()
 
-                    entry_time = datetime.now()
+                    entry_time = datetime.now(timezone.utc)
                     try:
                         cur.execute(
                             """
                             INSERT INTO active_sessions
-                                (slot, vehicle_number, vehicle_type, entry_time)
-                            VALUES (%s, %s, %s, %s)
+                                (slot, vehicle_number, vehicle_type, entry_time, operator)
+                            VALUES (%s, %s, %s, %s, %s)
                             """,
-                            (slot, vehicle_number, vehicle_type, entry_time),
+                            (slot, vehicle_number, vehicle_type, entry_time, operator),
                         )
                     except psycopg2.IntegrityError as e:
                         conn.rollback()
@@ -96,7 +101,7 @@ class ParkingLot:
         finally:
             conn.close()
 
-    def remove_vehicle(self, vehicle_number):
+    def remove_vehicle(self, vehicle_number, operator=None):
         conn = get_connection()
         try:
             ensure_schema(conn)
@@ -112,7 +117,7 @@ class ParkingLot:
                 if not found:
                     return None
 
-                exit_time = datetime.now()
+                exit_time = datetime.now(timezone.utc)
                 duration, fee = _calculate_fee(
                     found["entry_time"], exit_time, found["vehicle_type"]
                 )
@@ -121,8 +126,8 @@ class ParkingLot:
                     """
                     INSERT INTO parking_log
                         (vehicle_number, vehicle_type, slot, entry_time,
-                         exit_time, duration_hours, fee)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                         exit_time, duration_hours, fee, operator)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         vehicle_number,
@@ -132,6 +137,7 @@ class ParkingLot:
                         exit_time,
                         duration,
                         fee,
+                        operator,
                     ),
                 )
                 cur.execute(
@@ -150,7 +156,7 @@ class ParkingLot:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT slot, vehicle_number, vehicle_type, entry_time
+                    SELECT slot, vehicle_number, vehicle_type, entry_time, operator
                     FROM active_sessions ORDER BY slot
                     """
                 )
@@ -160,7 +166,8 @@ class ParkingLot:
                     "slot": row["slot"],
                     "vehicle_number": row["vehicle_number"],
                     "vehicle_type": row["vehicle_type"],
-                    "entry_time": row["entry_time"].strftime(DATE_FMT),
+                    "entry_time": to_ist_str(row["entry_time"]),
+                    "operator": row["operator"],
                 }
                 for row in rows
             ]
