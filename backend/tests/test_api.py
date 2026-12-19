@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import auth
 import db
-from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError
+from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError, UndoNotAvailableError
 from reports import (
     count_log_entries,
     generate_daily_report,
@@ -171,6 +171,80 @@ class TestIstDayBoundary:
 
         assert get_daily_report(date(2026, 12, 17))["total_vehicles"] == 1
         assert get_daily_report(date(2026, 12, 16))["total_vehicles"] == 0
+
+
+class TestUndoCheckout:
+    def test_undo_restores_active_session(self):
+        lot = ParkingLot(5)
+        slot = lot.park_vehicle("WB-01-UNDO-01", "car", operator="Asha")
+        lot.remove_vehicle("WB-01-UNDO-01", operator="Rahim")
+        assert lot.get_parked_vehicles() == []
+
+        restored_slot = lot.undo_checkout("WB-01-UNDO-01", operator="Rahim")
+        assert restored_slot == slot
+        parked = lot.get_parked_vehicles()
+        assert len(parked) == 1
+        assert parked[0]["vehicle_number"] == "WB-01-UNDO-01"
+        assert read_log() == []  # the log row was removed, not just the session restored
+
+    def test_undo_fails_if_nothing_to_undo(self):
+        lot = ParkingLot(5)
+        with pytest.raises(UndoNotAvailableError):
+            lot.undo_checkout("WB-01-NEVER-01")
+
+    def test_undo_fails_if_too_old(self):
+        lot = ParkingLot(5)
+        lot.park_vehicle("WB-01-OLD-01", "car")
+        lot.remove_vehicle("WB-01-OLD-01")
+        conn = db.get_connection()
+        db.ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE parking_log SET exit_time = now() - interval '2 minutes' "
+                "WHERE vehicle_number = %s",
+                ("WB-01-OLD-01",),
+            )
+        conn.commit()
+        conn.close()
+        with pytest.raises(UndoNotAvailableError):
+            lot.undo_checkout("WB-01-OLD-01")
+
+    def test_undo_fails_if_vehicle_reparked(self):
+        lot = ParkingLot(5)
+        lot.park_vehicle("WB-01-RE-01", "car")
+        lot.remove_vehicle("WB-01-RE-01")
+        lot.park_vehicle("WB-01-RE-01", "car")  # parked again before anyone hit undo
+        with pytest.raises(UndoNotAvailableError):
+            lot.undo_checkout("WB-01-RE-01")
+
+    def test_undo_fails_if_slot_reassigned(self):
+        lot = ParkingLot(1)  # one slot, so the only free slot gets reused immediately
+        lot.park_vehicle("WB-01-A-01", "car")
+        lot.remove_vehicle("WB-01-A-01")
+        lot.park_vehicle("WB-01-B-01", "car")  # takes the now-free (only) slot
+        with pytest.raises(UndoNotAvailableError):
+            lot.undo_checkout("WB-01-A-01")
+
+
+class TestLogSearch:
+    def _log_one(self, vehicle_number):
+        lot = ParkingLot(5)
+        lot.park_vehicle(vehicle_number, "car")
+        lot.remove_vehicle(vehicle_number)
+
+    def test_filters_by_partial_vehicle_number(self):
+        self._log_one("WB-01-FIND-01")
+        self._log_one("MH-02-OTHER-02")
+        results = read_log(vehicle_number="FIND")
+        assert len(results) == 1
+        assert results[0]["vehicle_number"] == "WB-01-FIND-01"
+        assert count_log_entries(vehicle_number="FIND") == 1
+
+    def test_no_filter_returns_everything(self):
+        self._log_one("WB-01-A-01")
+        self._log_one("WB-01-B-01")
+        assert len(read_log()) == 2
+        assert count_log_entries() == 2
 
 
 class TestLoginRateLimiting:

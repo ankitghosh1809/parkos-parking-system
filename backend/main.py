@@ -11,9 +11,11 @@ import qrcode
 import qrcode.image.svg
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 from datetime import date
 
+from db import get_connection
 from auth import (
     check_password,
     create_token,
@@ -21,7 +23,7 @@ from auth import (
     record_login_attempt,
     require_auth,
 )
-from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError
+from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError, UndoNotAvailableError
 from reports import (
     count_log_entries,
     get_all_time_summary,
@@ -160,6 +162,20 @@ def login(body: LoginRequest, request: Request):
 
 # ── routes ─────────────────────────────────────────────────
 
+@app.get("/api/health", summary="Health check")
+def health():
+    """Confirms the API can actually reach the database - for uptime
+    monitoring, not for the frontend. Returns 503 instead of raising,
+    since a failed health check is an expected, well-formed response,
+    not a server error."""
+    try:
+        conn = get_connection()
+        conn.close()
+        return {"status": "ok"}
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": str(e)})
+
+
 @app.get("/api/status", summary="Get lot status")
 def get_status():
     """Returns total, occupied, and available slot counts."""
@@ -226,14 +242,36 @@ def checkout_vehicle(vehicle_number: str, operator: str = Depends(require_auth))
     }
 
 
+@app.post("/api/checkout/undo/{vehicle_number}", summary="Undo a recent checkout")
+def undo_checkout(vehicle_number: str, operator: str = Depends(require_auth)):
+    """Reverses the most recent checkout for a vehicle, if it happened
+    within the last 60 seconds and nothing has since taken its slot or
+    re-parked the same vehicle. Requires operator login."""
+    vehicle_number = vehicle_number.strip().upper()
+    if not VEHICLE_NUMBER_PATTERN.match(vehicle_number):
+        raise HTTPException(
+            status_code=400,
+            detail="vehicle_number may only contain letters, numbers, "
+                   "hyphens, and spaces (max 20 characters)",
+        )
+    try:
+        slot = lot.undo_checkout(vehicle_number, operator=operator)
+    except UndoNotAvailableError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"message": "Checkout undone", "vehicle_number": vehicle_number, "slot": slot}
+
+
 @app.get("/api/log", summary="Transaction history")
-def transaction_log(limit: int = 50, offset: int = 0):
-    """Returns completed parking sessions, most recent first, paginated."""
+def transaction_log(limit: int = 50, offset: int = 0, q: str = None):
+    """Returns completed parking sessions, most recent first, paginated.
+    Pass q to filter by vehicle number (partial, case-insensitive match)
+    - e.g. looking up one plate's past visits for a dispute."""
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
+    q = q.strip().upper()[:20] if q else None
     return {
-        "records": read_log(limit=limit, offset=offset),
-        "total": count_log_entries(),
+        "records": read_log(limit=limit, offset=offset, vehicle_number=q),
+        "total": count_log_entries(vehicle_number=q),
         "limit": limit,
         "offset": offset,
     }

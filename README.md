@@ -47,12 +47,14 @@ to the actual deployment.
 - `POST /api/login` — Exchange the operator password for a session token (rate-limited per IP; optionally records an operator name, carried in the token)
 - `POST /api/park` — Park a vehicle; returns assigned slot *(requires login)*
 - `POST /api/checkout/{vehicle_number}` — Checkout, calculate fee, log session, return a UPI payment link + QR code if `UPI_VPA` is set *(requires login)*
+- `POST /api/checkout/undo/{vehicle_number}` — Undo a checkout made in the last 60 seconds, restoring the vehicle to its original slot *(requires login)*
 - `GET  /api/status` — Slot occupancy stats
 - `GET  /api/vehicles` — Currently parked vehicles
-- `GET  /api/log` — Transaction history, paginated (`?limit=&offset=`)
+- `GET  /api/log` — Transaction history, paginated (`?limit=&offset=`), optionally filtered by plate (`?q=` - partial, case-insensitive)
 - `GET  /api/log/export` — Full transaction history as a CSV download
 - `GET  /api/report` — Daily revenue report, bucketed by **IST calendar day** (`?report_date=YYYY-MM-DD`, defaults to today in IST); add `&format=csv` for a CSV download instead of JSON
 - `GET  /api/summary` — All-time totals
+- `GET  /api/health` — DB-connectivity check for uptime monitoring (`200` + `{"status":"ok"}`, or `503` on failure); not used by the frontend
 
 Browsing (status, vehicle list, history, reports) doesn't require
 login. Only the two actions that change data - parking and checking
@@ -67,9 +69,12 @@ out a vehicle - are gated behind the operator login.
 - Visual slot map (free / occupied)
 - Daily revenue report with a date picker (defaults to today in IST)
   and a per-type breakdown, plus CSV export
-- Paginated transaction history (newest first, "Load More"), plus full CSV export
+- Paginated transaction history (newest first, "Load More"), with a
+  live search box to filter by plate (partial match, carries across
+  pages), plus full CSV export
 - Receipt modal on checkout, with a UPI QR code (if configured), a
-  print button, and the operator who processed it
+  print button, an UNDO button (60-second window), and the operator
+  who processed it
 - Toast notifications
 
 ---
@@ -212,6 +217,15 @@ doesn't need this changed since the frontend and API share an origin.
   Nothing here confirms a payment actually happened; the operator
   still has to see the money (cash, or a confirmation in their own
   UPI app) before releasing the vehicle.
+- `POST /api/checkout/undo/{vehicle_number}` only works within 60
+  seconds of the checkout, and only if the slot hasn't been given to
+  another vehicle and the same plate hasn't already been re-parked -
+  it covers "checked out the wrong vehicle by mistake," not a general
+  audit/void trail. Any operator can undo any other operator's recent
+  checkout (there's no per-operator ownership check); the restored
+  session records whoever triggered the undo, not the original
+  parking operator, since only the checkout operator survives once a
+  session becomes a log row.
 
 ---
 
@@ -225,6 +239,24 @@ rather than fixes to the existing code:
   entry/exit here is still operator-triggered.
 - **Slot zoning/typing** - slots aren't reserved by vehicle type or
   physical zone; `ParkingLot` just assigns the first free slot.
+- **Token revocation / "logout everywhere"** - a session token is
+  valid until it expires (12 hours); there's no server-side way to
+  invalidate one early if a device is lost or an operator leaves.
+- **Full audit/void trail** - `/api/checkout/undo` covers the narrow
+  "undid it within 60 seconds" case only; there's no general history
+  of corrections, no ability to void or edit an older row, and no log
+  of *who* undid *whose* checkout beyond the restored row's operator
+  field.
+- **Multi-lot / multi-location** - one shared password and one slot
+  pool; nothing here scopes operators, slots, or reports to a
+  particular site.
+- **QR/barcode ticket-based entry** - vehicle number is the only
+  identifier; there's no printed ticket scanned at exit.
+- **Real payment-gateway verification** - the UPI QR code is a
+  convenience link, not a confirmed-payment webhook or receipt.
+- **Offline/degraded-mode operation** - the app does nothing useful
+  without a live database connection; there's no local queue-and-sync
+  for a spotty connection.
 
 ---
 

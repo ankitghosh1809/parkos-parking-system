@@ -956,6 +956,7 @@
           <div class="page-subtitle">All completed parking sessions</div>
         </div>
         <div style="display:flex;gap:10px">
+          <input type="text" id="h-search" placeholder="Search plate…" style="width:160px" oninput="loadHistory()">
           <button class="btn btn-ghost btn-sm" onclick="exportLogCsv()">EXPORT CSV</button>
           <button class="btn btn-ghost btn-sm" onclick="loadHistory()">REFRESH</button>
         </div>
@@ -1009,6 +1010,7 @@
     <hr class="divider"/>
     <div class="no-print" style="display:flex;gap:10px;margin-top:12px">
       <button class="btn btn-ghost" onclick="window.print()" style="flex:1">PRINT</button>
+      <button class="btn btn-danger" onclick="undoLastCheckout()" style="flex:1" id="receipt-undo-btn">UNDO</button>
       <button class="btn btn-primary" onclick="closeModal()" style="flex:2">DONE</button>
     </div>
   </div>
@@ -1321,6 +1323,8 @@
 
   // ── RECEIPT MODAL ─────────────────────────────────────────
   function showReceipt(r) {
+    lastCheckoutVehicle = r.vehicle_number;
+    document.getElementById('receipt-undo-btn').disabled = false;
     document.getElementById('receipt-vehicle').textContent = `Vehicle: ${r.vehicle_number}`;
     document.getElementById('receipt-rows').innerHTML = `
       <div class="receipt-row"><span class="key">Slot</span><span class="val">${r.slot}</span></div>
@@ -1347,6 +1351,26 @@
 
   function closeModal() {
     document.getElementById('receipt-modal').classList.remove('open');
+    lastCheckoutVehicle = null;
+  }
+
+  let lastCheckoutVehicle = null;
+
+  async function undoLastCheckout() {
+    if (!lastCheckoutVehicle) return;
+    const btn = document.getElementById('receipt-undo-btn');
+    btn.disabled = true;
+    try {
+      await api(`/api/checkout/undo/${encodeURIComponent(lastCheckoutVehicle)}`, { method: 'POST' });
+      toast('success', 'UNDONE', `${lastCheckoutVehicle} is back in the lot.`);
+      closeModal();
+      refreshHeader(); refreshSidebar();
+      if (document.getElementById('view-dashboard').classList.contains('active')) loadDashboard();
+      if (document.getElementById('view-vehicles').classList.contains('active')) loadVehicles();
+    } catch (e) {
+      toast('error', "CAN'T UNDO", e.message);
+      btn.disabled = false;
+    }
   }
 
   // ── ACTIVE VEHICLES ───────────────────────────────────────
@@ -1444,7 +1468,9 @@
 
   async function fetchHistoryPage() {
     try {
-      const { records, total } = await api(`/api/log?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}`);
+      const q = document.getElementById('h-search').value.trim();
+      const url = `/api/log?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}` + (q ? `&q=${encodeURIComponent(q)}` : '');
+      const { records, total } = await api(url);
       historyRows = historyOffset === 0 ? records : historyRows.concat(records);
       historyOffset += records.length;
       renderHistoryTable(total);

@@ -22,6 +22,15 @@ class LotFullError(Exception):
     """Raised when there is no free slot for the requested vehicle."""
 
 
+class UndoNotAvailableError(Exception):
+    """Raised when the most recent checkout for a vehicle can no
+    longer be safely undone (too old, or something has since taken
+    its slot or vehicle_number)."""
+
+
+UNDO_WINDOW_SECONDS = 60
+
+
 def _calculate_fee(entry_time, exit_time, vehicle_type):
     delta = exit_time - entry_time
     total_seconds = delta.total_seconds()
@@ -146,6 +155,80 @@ class ParkingLot:
                 )
             conn.commit()
             return int(found["slot"]), duration, fee
+        finally:
+            conn.close()
+
+    def undo_checkout(self, vehicle_number, operator=None):
+        """Reverse the most recent checkout for this vehicle, restoring
+        it to active_sessions with its original entry_time and slot -
+        covers the common "checked out the wrong row by mistake" case
+        without a full audit/void system.
+
+        Only allowed within UNDO_WINDOW_SECONDS of the checkout, and
+        only if nothing has since taken the slot or re-parked the same
+        vehicle_number; raises UndoNotAvailableError otherwise.
+        operator is who's undoing it (not necessarily who checked it
+        out originally), recorded on the restored session - the
+        original parking operator isn't recoverable, since only the
+        checkout operator is kept once a session becomes a log row.
+        """
+        conn = get_connection()
+        try:
+            ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, slot, vehicle_type, entry_time, exit_time
+                    FROM parking_log
+                    WHERE vehicle_number = %s
+                    ORDER BY exit_time DESC
+                    LIMIT 1
+                    """,
+                    (vehicle_number,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise UndoNotAvailableError(f"No checkout found for {vehicle_number}.")
+
+                age = (datetime.now(timezone.utc) - row["exit_time"]).total_seconds()
+                if age > UNDO_WINDOW_SECONDS:
+                    raise UndoNotAvailableError(
+                        f"Too late to undo - that checkout was {int(age)}s ago "
+                        f"(undo only works within {UNDO_WINDOW_SECONDS}s)."
+                    )
+
+                cur.execute(
+                    "SELECT 1 FROM active_sessions WHERE vehicle_number = %s",
+                    (vehicle_number,),
+                )
+                if cur.fetchone():
+                    raise UndoNotAvailableError(
+                        f"{vehicle_number} has already been parked again - can't undo."
+                    )
+
+                cur.execute("SELECT 1 FROM active_sessions WHERE slot = %s", (row["slot"],))
+                if cur.fetchone():
+                    raise UndoNotAvailableError(
+                        f"Slot {row['slot']} has already been reassigned - can't undo."
+                    )
+
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO active_sessions
+                            (slot, vehicle_number, vehicle_type, entry_time, operator)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (row["slot"], vehicle_number, row["vehicle_type"], row["entry_time"], operator),
+                    )
+                except psycopg2.IntegrityError:
+                    conn.rollback()
+                    raise UndoNotAvailableError(
+                        f"{vehicle_number} or slot {row['slot']} changed just now - can't undo."
+                    )
+                cur.execute("DELETE FROM parking_log WHERE id = %s", (row["id"],))
+            conn.commit()
+            return int(row["slot"])
         finally:
             conn.close()
 

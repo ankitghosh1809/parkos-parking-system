@@ -27,7 +27,7 @@ def _log_row_to_dict(row):
     }
 
 
-def read_log(limit=None, offset=0):
+def read_log(limit=None, offset=0, vehicle_number=None):
     """Return parking_log rows, newest first.
 
     With limit=None (the default), returns every row - appropriate for
@@ -35,7 +35,8 @@ def read_log(limit=None, offset=0):
     use get_daily_report/get_all_time_summary below, which aggregate
     in SQL instead of pulling every row into Python). Pass an explicit
     limit to page through the log instead (used by the /api/log
-    endpoint).
+    endpoint). vehicle_number, if given, filters to a partial,
+    case-insensitive match (e.g. looking up one plate's past visits).
     """
     conn = get_connection()
     try:
@@ -45,12 +46,15 @@ def read_log(limit=None, offset=0):
                 SELECT vehicle_number, vehicle_type, slot, entry_time,
                        exit_time, duration_hours, fee, operator
                 FROM parking_log
-                ORDER BY exit_time DESC
             """
             params = []
+            if vehicle_number:
+                query += " WHERE vehicle_number ILIKE %s"
+                params.append(f"%{vehicle_number}%")
+            query += " ORDER BY exit_time DESC"
             if limit is not None:
                 query += " LIMIT %s OFFSET %s"
-                params = [limit, offset]
+                params += [limit, offset]
             cur.execute(query, params)
             rows = cur.fetchall()
         return [_log_row_to_dict(row) for row in rows]
@@ -58,12 +62,18 @@ def read_log(limit=None, offset=0):
         conn.close()
 
 
-def count_log_entries():
+def count_log_entries(vehicle_number=None):
     conn = get_connection()
     try:
         ensure_schema(conn)
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM parking_log")
+            if vehicle_number:
+                cur.execute(
+                    "SELECT COUNT(*) AS n FROM parking_log WHERE vehicle_number ILIKE %s",
+                    (f"%{vehicle_number}%",),
+                )
+            else:
+                cur.execute("SELECT COUNT(*) AS n FROM parking_log")
             return cur.fetchone()["n"]
     finally:
         conn.close()
