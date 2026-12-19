@@ -1057,7 +1057,7 @@
     if (!badge) return;
     if (getToken()) {
       const who = getOperatorName() ? escapeHtml(getOperatorName()) : 'OPERATOR';
-      badge.innerHTML = `<span style="color:var(--green)">${who} LOGGED IN</span> · <a href="#" onclick="logout();return false;" style="color:var(--muted)">Logout</a>`;
+      badge.innerHTML = `<span style="color:var(--green)">${who} LOGGED IN</span> · <a href="#" onclick="logout();return false;" style="color:var(--muted)">Logout</a> · <a href="#" onclick="logoutAll();return false;" style="color:var(--danger)">Logout everywhere</a>`;
     } else {
       badge.innerHTML = `<a href="#" onclick="openLogin();return false;" style="color:var(--accent)">OPERATOR LOGIN</a>`;
     }
@@ -1106,6 +1106,17 @@
   function logout() {
     clearToken();
     toast('success', 'LOGGED OUT', 'Operator session ended.');
+  }
+
+  async function logoutAll() {
+    if (!confirm('Log out ALL operators everywhere? Anyone currently logged in (including you) will need to log in again.')) return;
+    try {
+      await api('/api/logout-all', { method: 'POST' });
+      clearToken();
+      toast('success', 'SESSIONS REVOKED', 'Everyone has been logged out.');
+    } catch (e) {
+      toast('error', 'ERROR', e.message);
+    }
   }
 
   // ── NAVIGATION ────────────────────────────────────────────

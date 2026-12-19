@@ -29,7 +29,7 @@ from fastapi import Header, HTTPException
 
 from db import get_connection, ensure_schema
 
-TOKEN_TTL_SECONDS = 12 * 60 * 60  # 12 hours
+TOKEN_TTL_SECONDS = int(os.environ.get("TOKEN_TTL_HOURS", "12")) * 60 * 60
 
 MAX_FAILED_LOGIN_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 15 * 60  # window the failed attempts are counted over
@@ -67,7 +67,11 @@ def create_token(operator: str = None) -> str:
     in the token so later requests can attribute an action to them
     (see require_auth) without a real per-user login system.
     """
-    payload = {"exp": int(time.time()) + TOKEN_TTL_SECONDS}
+    now = time.time()
+    # iat keeps full float precision (unlike exp) so a revoke_all_tokens()
+    # call a moment before or after this one compares unambiguously -
+    # see _revoked_since.
+    payload = {"iat": now, "exp": int(now) + TOKEN_TTL_SECONDS}
     if operator:
         payload["op"] = operator.strip()[:50]
     payload_b64 = _b64encode(json.dumps(payload).encode())
@@ -88,12 +92,53 @@ def _decode_token(token: str):
         return None
     if not isinstance(payload, dict) or payload.get("exp", 0) <= time.time():
         return None
+    if _revoked_since(payload.get("iat", 0)):
+        return None
     return payload
 
 
 def verify_token(token: str) -> bool:
     """Check a token's signature and expiry. Never raises on bad input."""
     return _decode_token(token) is not None
+
+
+def revoke_all_tokens() -> None:
+    """Invalidate every token issued before now - e.g. a lost device or
+    a suspected leak. There's one shared password and tokens aren't
+    tied to individual operators (see module docstring), so this
+    can't revoke a single operator's session - it logs out everyone,
+    including whoever calls it."""
+    conn = get_connection()
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO token_revocations DEFAULT VALUES")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _revoked_since(iat) -> bool:
+    """True if revoke_all_tokens() ran at or after this token's issue
+    time. Fails open (treated as not revoked) if the database can't be
+    reached - same tradeoff as the login rate limiter: a DB hiccup
+    shouldn't take down every authenticated action when the write
+    routes it gates would fail on the same outage moments later anyway.
+    """
+    try:
+        conn = get_connection()
+    except Exception:
+        return False
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT MAX(revoked_at) AS cutoff FROM token_revocations")
+            cutoff = cur.fetchone()["cutoff"]
+        return cutoff is not None and cutoff.timestamp() > (iat or 0)
+    except Exception:
+        return False
+    finally:
+        conn.close()
 
 
 def check_password(password: str) -> bool:

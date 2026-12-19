@@ -22,6 +22,7 @@ from auth import (
     is_login_rate_limited,
     record_login_attempt,
     require_auth,
+    revoke_all_tokens,
 )
 from parking import ParkingLot, VehicleAlreadyParkedError, LotFullError, UndoNotAvailableError
 from reports import (
@@ -158,6 +159,18 @@ def login(body: LoginRequest, request: Request):
     if not ok:
         raise HTTPException(status_code=401, detail="Incorrect password.")
     return {"token": create_token(body.operator)}
+
+
+@app.post("/api/logout-all", summary="Revoke all active sessions")
+def logout_all(operator: str = Depends(require_auth)):
+    """Immediately invalidates every outstanding operator token - for a
+    lost/stolen device, since there's no way to revoke just one
+    session (see auth.revoke_all_tokens). Logs out everyone, including
+    whoever calls this; requires a currently-valid login so it can't
+    be used to lock out operators by an anonymous caller.
+    """
+    revoke_all_tokens()
+    return {"message": "All sessions revoked. Everyone (including you) will need to log in again."}
 
 
 # ── routes ─────────────────────────────────────────────────

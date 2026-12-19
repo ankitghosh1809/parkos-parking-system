@@ -123,6 +123,14 @@ def ensure_schema(conn):
             "CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_time "
             "ON login_attempts (ip, attempted_at)"
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS token_revocations (
+                id         SERIAL PRIMARY KEY,
+                revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            """
+        )
 
         # Additive migrations for databases created before this column
         # existed - IF NOT EXISTS makes this safe to run every cold

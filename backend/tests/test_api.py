@@ -28,7 +28,10 @@ def clean_tables():
     conn = db.get_connection()
     db.ensure_schema(conn)
     with conn.cursor() as cur:
-        cur.execute("TRUNCATE active_sessions, parking_log, login_attempts RESTART IDENTITY")
+        cur.execute(
+            "TRUNCATE active_sessions, parking_log, login_attempts, "
+            "token_revocations RESTART IDENTITY"
+        )
     conn.commit()
     conn.close()
     yield
@@ -245,6 +248,37 @@ class TestLogSearch:
         self._log_one("WB-01-B-01")
         assert len(read_log()) == 2
         assert count_log_entries() == 2
+
+
+class TestTokenRevocation:
+    def test_valid_token_verifies(self):
+        token = auth.create_token()
+        assert auth.verify_token(token) is True
+
+    def test_revoke_all_invalidates_a_previously_issued_token(self):
+        token = auth.create_token()
+        assert auth.verify_token(token) is True
+        auth.revoke_all_tokens()
+        assert auth.verify_token(token) is False
+
+    def test_token_issued_after_revocation_is_unaffected(self):
+        auth.revoke_all_tokens()
+        token = auth.create_token()
+        assert auth.verify_token(token) is True
+
+    def test_revocation_check_fails_open_if_db_unreachable(self, monkeypatch):
+        """A DB hiccup must not take down every authenticated action -
+        same tradeoff as the login rate limiter, and for the same
+        reason (see auth._revoked_since)."""
+        token = auth.create_token()
+        auth.revoke_all_tokens()
+        assert auth.verify_token(token) is False  # sanity check: really revoked
+
+        def _boom():
+            raise RuntimeError("db unreachable")
+
+        monkeypatch.setattr(auth, "get_connection", _boom)
+        assert auth.verify_token(token) is True  # fails open, not closed
 
 
 class TestLoginRateLimiting:

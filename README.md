@@ -45,6 +45,7 @@ to the actual deployment.
 
 **Backend (FastAPI)**
 - `POST /api/login` — Exchange the operator password for a session token (rate-limited per IP; optionally records an operator name, carried in the token)
+- `POST /api/logout-all` — Revoke every outstanding session token immediately (lost device, suspected leak) *(requires login)*
 - `POST /api/park` — Park a vehicle; returns assigned slot *(requires login)*
 - `POST /api/checkout/{vehicle_number}` — Checkout, calculate fee, log session, return a UPI payment link + QR code if `UPI_VPA` is set *(requires login)*
 - `POST /api/checkout/undo/{vehicle_number}` — Undo a checkout made in the last 60 seconds, restoring the vehicle to its original slot *(requires login)*
@@ -124,6 +125,10 @@ Optional:
   skip payment collection entirely - checkout still works.
 - `UPI_PAYEE_NAME` — display name shown in the operator's UPI app
   (defaults to `ParkOS`).
+- `TOKEN_TTL_HOURS` — how long a login session lasts before it expires
+  on its own (defaults to `12`). Shortening this bounds the damage a
+  leaked token can do; `POST /api/logout-all` (see below) revokes
+  everyone's session immediately instead of waiting out the expiry.
 
 ### 2 — Backend
 
@@ -192,8 +197,19 @@ doesn't need this changed since the frontend and API share an origin.
 ## Security notes
 
 - Parking and checkout require an operator login (`POST /api/login`
-  with `OPERATOR_PASSWORD`, returns a signed bearer token valid for 12
-  hours). Read-only endpoints are intentionally left open.
+  with `OPERATOR_PASSWORD`, returns a signed bearer token valid for
+  `TOKEN_TTL_HOURS`, default 12). Read-only endpoints are
+  intentionally left open.
+- Tokens are stateless (signature + expiry, no DB lookup) until
+  `POST /api/logout-all` is called, which invalidates every token
+  issued before that moment - checked via one extra `token_revocations`
+  lookup per request from then on. Since there's one shared password
+  and no per-operator identity, this can only revoke *everyone's*
+  session at once, including the caller's; there's no way to kick out
+  a single compromised session while leaving others logged in. Like
+  the rate limiter, this check fails open (treats the token as valid)
+  if the database can't be reached, rather than locking every operator
+  out over a DB hiccup.
 - Login is rate-limited per IP (5 failed attempts / 15 minutes,
   tracked in the `login_attempts` table) to slow down brute-forcing
   the single shared password. If the attempt log can't be reached,
@@ -239,9 +255,6 @@ rather than fixes to the existing code:
   entry/exit here is still operator-triggered.
 - **Slot zoning/typing** - slots aren't reserved by vehicle type or
   physical zone; `ParkingLot` just assigns the first free slot.
-- **Token revocation / "logout everywhere"** - a session token is
-  valid until it expires (12 hours); there's no server-side way to
-  invalidate one early if a device is lost or an operator leaves.
 - **Full audit/void trail** - `/api/checkout/undo` covers the narrow
   "undid it within 60 seconds" case only; there's no general history
   of corrections, no ability to void or edit an older row, and no log
